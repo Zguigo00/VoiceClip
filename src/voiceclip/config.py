@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 ENV_DATA_DIR = "VOICECLIP_DATA_DIR"
-DEFAULT_HOTKEY = "Alt+Space"
+DEFAULT_HOTKEY = "F2"
 DEFAULT_IDLE_UNLOAD_MINUTES = 5
 MODEL_SUBDIR_NAME = "sense-voice-int8"
 

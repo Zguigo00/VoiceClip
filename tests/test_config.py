@@ -24,7 +24,7 @@ def test_data_dir_respects_env_override(tmp_path: Path, monkeypatch) -> None:
 def test_load_config_returns_defaults_when_missing(tmp_path: Path) -> None:
     cfg = load_config(tmp_path / "config.json")
     assert cfg == AppConfig(
-        hotkey="Alt+Space",
+        hotkey="F2",
         mic_device=None,
         idle_unload_minutes=5,
         autostart=False,

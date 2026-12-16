@@ -11,10 +11,10 @@ from voiceclip.config import AppConfig
 from voiceclip.win32_hotkey import parse_hotkey
 
 HOTKEY_PRESETS = (
+    "F2",
     "Alt+Space",
     "Ctrl+Shift+Space",
     "Alt+V",
-    "F2",
     "F8",
 )
 
