@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voiceclip"
+version = "0.1.0"
+description = "Lightweight offline Windows speech-to-text clipboard utility powered by sherpa-onnx SenseVoice-Small"
+requires-python = ">=3.11"
+dependencies = [
+    "sherpa-onnx>=1.10.0",
+    "sounddevice>=0.4.6",
+    "numpy>=1.24.0",
+    "pystray>=0.19.5",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
