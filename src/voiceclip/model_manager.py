@@ -53,12 +53,12 @@ DEFAULT_SOURCES: tuple[ModelSource, ...] = (
         urls={
             "model": (
                 "https://hf-mirror.com/csukuangfj/"
-                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/"
+                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
                 "resolve/main/model.int8.onnx"
             ),
             "tokens": (
                 "https://hf-mirror.com/csukuangfj/"
-                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/"
+                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
                 "resolve/main/tokens.txt"
             ),
         },
@@ -69,12 +69,12 @@ DEFAULT_SOURCES: tuple[ModelSource, ...] = (
         urls={
             "model": (
                 "https://huggingface.co/csukuangfj/"
-                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/"
+                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
                 "resolve/main/model.int8.onnx"
             ),
             "tokens": (
                 "https://huggingface.co/csukuangfj/"
-                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/"
+                "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/"
                 "resolve/main/tokens.txt"
             ),
         },
