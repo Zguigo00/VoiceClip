@@ -217,3 +217,10 @@ uv run pytest -v -k "not e2e"
 - 语音识别推理引擎：[k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
 - 离线语音模型：[FunAudioLLM/SenseVoiceSmall](https://github.com/FunAudioLLM/SenseVoice)（`sherpa-onnx` INT8 量化导出）
 - 设计文档与实现计划：[设计文档](docs/superpowers/specs/2026-12-16-voice-clip-design.md) · [实现计划](docs/superpowers/plans/2026-12-16-voice-clip.md)
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
+
