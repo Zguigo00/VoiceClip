@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Any, Literal
 
+import numpy as np
+
 from voiceclip.audio import AudioError, MAX_RECORDING_SECONDS, MIN_RECORDING_SECONDS
 from voiceclip.config import AppConfig
 from voiceclip.model_manager import ModelDownloadError
@@ -24,6 +26,7 @@ COPIED_AUTO_HIDE_MS = 2500
 ERROR_AUTO_HIDE_MS = 3500
 READY_AUTO_HIDE_MS = 2500
 TICK_INTERVAL_S = 0.04
+MIN_PEAK_AMPLITUDE = 0.002
 
 
 class AppState(str, Enum):
@@ -86,6 +89,7 @@ class VoiceClipController:
         max_recording_s: float = MAX_RECORDING_SECONDS,
         warning_start_s: float = 25.0,
         min_recording_s: float = MIN_RECORDING_SECONDS,
+        min_peak_amplitude: float = MIN_PEAK_AMPLITUDE,
     ) -> None:
         self._config = replace(config)
         self._config_saver = config_saver
@@ -101,8 +105,11 @@ class VoiceClipController:
         self._max_recording_s = float(max_recording_s)
         self._warning_start_s = float(warning_start_s)
         self._min_recording_s = float(min_recording_s)
+        self._min_peak_amplitude = float(min_peak_amplitude)
 
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
+        self._hud_lock = threading.Lock()
         self._state = AppState.IDLE
         self._history: list[HistoryEntry] = []
         self._session_id = 0
@@ -142,36 +149,47 @@ class VoiceClipController:
 
     def toggle_recording(self) -> None:
         """Toggle between IDLE and RECORDING; ignored during DOWNLOADING or TRANSCRIBING."""
-        with self._lock:
-            current = self._state
-            session_id = self._session_id
-
-        if current in (AppState.DOWNLOADING, AppState.TRANSCRIBING):
+        if self._shutdown.is_set():
             return
-        if current == AppState.RECORDING:
+        action: str | None = None
+        session_id = 0
+        with self._op_lock:
+            if self._shutdown.is_set():
+                return
+            with self._lock:
+                current = self._state
+                session_id = self._session_id
+
+            if current in (AppState.DOWNLOADING, AppState.TRANSCRIBING):
+                return
+            if current == AppState.RECORDING:
+                action = "finish"
+            elif not self._model_manager.is_ready():
+                action = "download"
+            else:
+                self._begin_recording_locked()
+                return
+
+        if action == "finish":
             self._finish_recording(session_id)
-            return
-
-        if not self._model_manager.is_ready():
+        elif action == "download":
             self._start_model_download()
-            return
-
-        self._begin_recording()
 
     def cancel_recording(self) -> None:
         """Cancel an active recording without modifying the clipboard."""
-        with self._lock:
-            if self._state != AppState.RECORDING:
-                return
-            self._session_id += 1
-            self._tick_stop.set()
-            self._state = AppState.IDLE
+        with self._op_lock:
+            with self._lock:
+                if self._state != AppState.RECORDING:
+                    return
+                self._session_id += 1
+                self._tick_stop.set()
+                self._state = AppState.IDLE
 
-        self._hotkey_manager.set_cancel_enabled(False)
-        try:
-            self._recorder.cancel()
-        except Exception:
-            logger.exception("Error cancelling audio recorder")
+            self._hotkey_manager.set_cancel_enabled(False)
+            try:
+                self._recorder.cancel()
+            except Exception:
+                logger.exception("Error cancelling audio recorder")
 
         self._notify_state(AppState.IDLE)
         self._emit_hud(HudEvent(kind="hidden"))
@@ -211,7 +229,7 @@ class VoiceClipController:
         self._notify_history()
 
     def apply_settings(self, new_config: AppConfig) -> tuple[bool, str]:
-        """Validate and apply updated settings, preserving existing hotkey on conflict."""
+        """Validate and apply updated settings, rolling back live state on partial failure."""
         try:
             parsed = parse_hotkey(new_config.hotkey)
         except ValueError as exc:
@@ -223,28 +241,55 @@ class VoiceClipController:
             idle_unload_minutes=max(0, int(new_config.idle_unload_minutes)),
         )
         prev = self.config
+        prev_was_registered = bool(getattr(self._hotkey_manager, "is_registered", True))
 
-        if updated.hotkey != prev.hotkey:
+        needs_hotkey_update = (updated.hotkey != prev.hotkey) or (not prev_was_registered)
+        hotkey_updated = False
+        autostart_updated = False
+        devices_updated = False
+
+        def _rollback() -> None:
+            if devices_updated:
+                self._recorder.set_device_name(prev.mic_device)
+                self._recognizer.set_idle_timeout(float(prev.idle_unload_minutes) * 60.0)
+            if autostart_updated and self._autostart_setter is not None:
+                try:
+                    self._autostart_setter(prev.autostart)
+                except Exception:
+                    logger.exception("Failed to roll back autostart setting")
+            if hotkey_updated and updated.hotkey != prev.hotkey:
+                try:
+                    self._hotkey_manager.update_hotkey(prev.hotkey)
+                except Exception:
+                    logger.exception("Failed to roll back hotkey setting")
+
+        if needs_hotkey_update:
             if not self._hotkey_manager.update_hotkey(updated.hotkey):
                 return False, f"快捷键 {updated.hotkey} 已被其他软件占用"
+            hotkey_updated = True
 
         if self._autostart_setter is not None and updated.autostart != prev.autostart:
             try:
                 self._autostart_setter(updated.autostart)
+                autostart_updated = True
             except Exception as exc:
                 logger.exception("Failed to update autostart setting")
+                _rollback()
                 return False, f"开机自启设置失败：{exc}"
 
         self._recorder.set_device_name(updated.mic_device)
         self._recognizer.set_idle_timeout(float(updated.idle_unload_minutes) * 60.0)
+        devices_updated = True
 
-        with self._lock:
-            self._config = updated
         try:
             self._config_saver(updated)
         except Exception as exc:
             logger.exception("Failed to save configuration")
+            _rollback()
             return False, f"保存配置失败：{exc}"
+
+        with self._lock:
+            self._config = updated
 
         self._notify_state(self.state)
         return True, ""
@@ -253,38 +298,39 @@ class VoiceClipController:
         """Stop timers, cancel active capture, release hotkeys/model, and wipe memory history."""
         self._shutdown.set()
         self._tick_stop.set()
-        if self.state == AppState.RECORDING:
+        with self._op_lock:
+            if self.state == AppState.RECORDING:
+                try:
+                    self._recorder.cancel()
+                except Exception:
+                    pass
             try:
-                self._recorder.cancel()
+                self._hotkey_manager.set_cancel_enabled(False)
+                self._hotkey_manager.stop()
             except Exception:
-                pass
-        try:
-            self._hotkey_manager.set_cancel_enabled(False)
-            self._hotkey_manager.stop()
-        except Exception:
-            logger.exception("Error stopping hotkey manager")
-        try:
-            self._recognizer.close()
-        except Exception:
-            logger.exception("Error closing recognizer")
-        with self._lock:
-            self._history.clear()
-            self._state = AppState.IDLE
+                logger.exception("Error stopping hotkey manager")
+            try:
+                self._recognizer.close()
+            except Exception:
+                logger.exception("Error closing recognizer")
+            with self._lock:
+                self._session_id += 1
+                self._history.clear()
+                self._state = AppState.IDLE
 
-    def _begin_recording(self) -> None:
+    def _begin_recording_locked(self) -> None:
+        """Caller must hold self._op_lock."""
         with self._lock:
-            if self._state != AppState.IDLE:
+            if self._state != AppState.IDLE or self._shutdown.is_set():
                 return
             self._session_id += 1
             session_id = self._session_id
-            self._tick_stop = threading.Event()
-            self._state = AppState.RECORDING
+            tick_stop = threading.Event()
+            self._tick_stop = tick_stop
 
         try:
             self._recorder.start()
         except AudioError as exc:
-            with self._lock:
-                self._state = AppState.IDLE
             self._notify_state(AppState.IDLE)
             self._emit_hud(
                 HudEvent(
@@ -296,8 +342,6 @@ class VoiceClipController:
             return
         except Exception as exc:
             logger.exception("Unexpected error starting recorder")
-            with self._lock:
-                self._state = AppState.IDLE
             self._notify_state(AppState.IDLE)
             self._emit_hud(
                 HudEvent(
@@ -308,9 +352,15 @@ class VoiceClipController:
             )
             return
 
+        with self._lock:
+            self._state = AppState.RECORDING
+
         self._hotkey_manager.set_cancel_enabled(True)
         self._notify_state(AppState.RECORDING)
-        self._emit_hud(HudEvent(kind="recording", elapsed_s=0.0, level=0.0))
+        self._emit_recording_hud_if_active(
+            session_id,
+            HudEvent(kind="recording", elapsed_s=0.0, level=0.0),
+        )
 
         # Warm up recognizer in parallel while the user is speaking so stop->result is instant.
         threading.Thread(
@@ -321,7 +371,7 @@ class VoiceClipController:
 
         threading.Thread(
             target=self._recording_tick_loop,
-            args=(session_id, self._tick_stop),
+            args=(session_id, tick_stop),
             name="voiceclip-tick",
             daemon=True,
         ).start()
@@ -347,40 +397,48 @@ class VoiceClipController:
             countdown: int | None = None
             if elapsed >= self._warning_start_s:
                 countdown = max(1, int(math.ceil(self._max_recording_s - elapsed)))
-            self._emit_hud(
+            self._emit_recording_hud_if_active(
+                session_id,
                 HudEvent(
                     kind="recording",
                     elapsed_s=elapsed,
                     countdown_s=countdown,
                     level=level,
-                )
+                ),
             )
 
     def _finish_recording(self, session_id: int) -> None:
-        with self._lock:
-            if self._state != AppState.RECORDING or self._session_id != session_id:
-                return
-            self._tick_stop.set()
-            self._state = AppState.TRANSCRIBING
+        with self._op_lock:
+            with self._lock:
+                if self._state != AppState.RECORDING or self._session_id != session_id:
+                    return
+                self._session_id += 1
+                self._tick_stop.set()
+                self._state = AppState.TRANSCRIBING
 
-        self._hotkey_manager.set_cancel_enabled(False)
+            self._hotkey_manager.set_cancel_enabled(False)
+            try:
+                recording = self._recorder.stop()
+            except Exception as exc:
+                logger.exception("Error stopping audio recorder")
+                self._set_idle()
+                self._emit_hud(
+                    HudEvent(
+                        kind="error",
+                        text=f"结束录音失败：{exc}",
+                        auto_hide_ms=ERROR_AUTO_HIDE_MS,
+                    )
+                )
+                return
+
         self._notify_state(AppState.TRANSCRIBING)
 
-        try:
-            recording = self._recorder.stop()
-        except Exception as exc:
-            logger.exception("Error stopping audio recorder")
-            self._set_idle()
-            self._emit_hud(
-                HudEvent(
-                    kind="error",
-                    text=f"结束录音失败：{exc}",
-                    auto_hide_ms=ERROR_AUTO_HIDE_MS,
-                )
-            )
-            return
-
-        if recording.duration_s < self._min_recording_s or recording.samples.size == 0:
+        peak = float(np.max(np.abs(recording.samples))) if recording.samples.size else 0.0
+        if (
+            recording.duration_s < self._min_recording_s
+            or recording.samples.size == 0
+            or peak < self._min_peak_amplitude
+        ):
             self._set_idle()
             self._emit_hud(
                 HudEvent(
@@ -519,10 +577,21 @@ class VoiceClipController:
         self._notify_state(AppState.IDLE)
 
     def _emit_hud(self, event: HudEvent) -> None:
-        try:
-            self._on_hud(event)
-        except Exception:
-            logger.exception("HUD callback raised")
+        with self._hud_lock:
+            try:
+                self._on_hud(event)
+            except Exception:
+                logger.exception("HUD callback raised")
+
+    def _emit_recording_hud_if_active(self, session_id: int, event: HudEvent) -> None:
+        with self._hud_lock:
+            with self._lock:
+                if self._state != AppState.RECORDING or self._session_id != session_id:
+                    return
+            try:
+                self._on_hud(event)
+            except Exception:
+                logger.exception("HUD callback raised")
 
     def _notify_state(self, state: AppState) -> None:
         if self._on_state_change is not None:

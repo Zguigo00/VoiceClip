@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import logging
+import threading
 
 from PIL import Image, ImageDraw
 import pystray
@@ -65,7 +66,9 @@ class VoiceClipTray:
 
         self._idle_icon = build_tray_icon_image(recording=False)
         self._recording_icon = build_tray_icon_image(recording=True)
+        self._lock = threading.Lock()
         self._icon: pystray.Icon | None = None
+        self._last_recording: bool = False
 
     def build_menu_items(self) -> list[pystray.MenuItem]:
         """Build the current tray menu items reflecting state, hotkey, and recent history."""
@@ -112,32 +115,40 @@ class VoiceClipTray:
 
     def start_detached(self) -> None:
         """Start the pystray icon in its own background Windows message thread."""
-        if self._icon is not None:
-            return
-        self._icon = pystray.Icon(
-            name="VoiceClip",
-            icon=self._idle_icon,
-            title="VoiceClip — 轻量语音转文字",
-            menu=pystray.Menu(lambda: self.build_menu_items()),
-        )
-        self._icon.run_detached()
+        with self._lock:
+            if self._icon is not None:
+                return
+            icon = pystray.Icon(
+                name="VoiceClip",
+                icon=self._idle_icon,
+                title="VoiceClip — 轻量语音转文字",
+                menu=pystray.Menu(lambda: self.build_menu_items()),
+            )
+            self._icon = icon
+            self._last_recording = False
+        icon.run_detached()
 
     def refresh(self) -> None:
-        """Refresh tray icon appearance and menu entries after state or history changes."""
-        icon = self._icon
-        if icon is None:
-            return
-        try:
-            recording = self._get_state() == AppState.RECORDING
-            icon.icon = self._recording_icon if recording else self._idle_icon
-            icon.update_menu()
-        except Exception:
-            logger.exception("Failed to refresh tray icon")
+        """Refresh tray icon appearance and menu entries safely after state or history changes."""
+        with self._lock:
+            icon = self._icon
+            if icon is None or not getattr(icon, "visible", False):
+                return
+            try:
+                recording = self._get_state() == AppState.RECORDING
+                if recording != self._last_recording:
+                    icon.icon = self._recording_icon if recording else self._idle_icon
+                    self._last_recording = recording
+                icon.update_menu()
+            except Exception:
+                logger.exception("Failed to refresh tray icon")
 
     def stop(self) -> None:
         """Stop and remove the system tray icon cleanly."""
-        icon = self._icon
-        self._icon = None
+        with self._lock:
+            icon = self._icon
+            self._icon = None
+            self._last_recording = False
         if icon is not None:
             try:
                 icon.stop()

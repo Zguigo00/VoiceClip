@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_FILENAME = "model.int8.onnx"
 TOKENS_FILENAME = "tokens.txt"
-DEFAULT_MIN_MODEL_BYTES = 10_000_000
+DEFAULT_MIN_MODEL_BYTES = 150_000_000
 CHUNK_SIZE = 65_536
 HTTP_TIMEOUT_S = 30.0
 USER_AGENT = "VoiceClip/0.1"
@@ -251,6 +251,11 @@ class ModelManager:
                         if pct != last_reported:
                             last_reported = pct
                             on_progress(pct, stage_name)
+
+            if content_length > 0 and downloaded != content_length:
+                raise ModelDownloadError(
+                    f"下载不完整（预期 {content_length} 字节，实际 {downloaded} 字节）"
+                )
 
     @staticmethod
     def _extract_tar_bz2(

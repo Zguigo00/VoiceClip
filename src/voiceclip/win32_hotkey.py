@@ -179,7 +179,11 @@ class HotkeyManager:
 
     def start(self, hotkey: str) -> bool:
         """Start the Win32 hotkey thread and register the toggle hotkey."""
-        spec = parse_hotkey(hotkey)
+        try:
+            spec = parse_hotkey(hotkey)
+        except ValueError as exc:
+            logger.warning("Invalid hotkey %r on start: %s", hotkey, exc)
+            return False
         if self._thread is None or not self._thread.is_alive():
             self._stopped = False
             self._ready.clear()

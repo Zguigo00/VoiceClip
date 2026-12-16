@@ -51,3 +51,13 @@ def test_hotkey_manager_registers_updates_and_detects_conflict() -> None:
     finally:
         m2.stop()
         m1.stop()
+
+
+def test_hotkey_manager_start_returns_false_on_invalid_hotkey() -> None:
+    mgr = HotkeyManager(on_toggle=lambda: None, on_cancel=lambda: None)
+    try:
+        assert mgr.start("NotAValidHotkey") is False
+        assert mgr.is_registered is False
+    finally:
+        mgr.stop()
+

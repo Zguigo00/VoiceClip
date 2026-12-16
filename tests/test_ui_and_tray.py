@@ -41,3 +41,58 @@ def test_tray_menu_builds_dynamic_history_and_toggle_label() -> None:
     assert any("最近识别" in lbl for lbl in labels)
     assert any("设置" in lbl for lbl in labels)
     assert any("退出" in lbl for lbl in labels)
+
+
+def test_tray_refresh_skips_redundant_icon_reassignment_and_hidden_menu_update() -> None:
+    class SpyIcon:
+        def __init__(self) -> None:
+            self._icon = None
+            self.icon_sets = 0
+            self.menu_updates = 0
+            self.visible = False
+
+        @property
+        def icon(self):
+            return self._icon
+
+        @icon.setter
+        def icon(self, value) -> None:
+            self._icon = value
+            self.icon_sets += 1
+
+        def update_menu(self) -> None:
+            self.menu_updates += 1
+
+    state_box = {"state": AppState.IDLE}
+    tray = VoiceClipTray(
+        on_toggle=lambda: None,
+        on_open_settings=lambda: None,
+        on_copy_history=lambda _i: None,
+        on_clear_history=lambda: None,
+        on_open_data_dir=lambda: None,
+        on_quit=lambda: None,
+        get_state=lambda: state_box["state"],
+        get_hotkey=lambda: "Alt+Space",
+        get_history=lambda: [],
+    )
+    spy = SpyIcon()
+    tray._icon = spy
+
+    # While icon is not yet visible/ready, refresh must skip touching Win32 handles
+    tray.refresh()
+    assert spy.icon_sets == 0
+    assert spy.menu_updates == 0
+
+    spy.visible = True
+    tray.refresh()
+    tray.refresh()
+    # Idle state unchanged -> icon set only once (or not rewritten redundantly)
+    assert spy.icon_sets == 0
+    assert spy.menu_updates == 2
+
+    state_box["state"] = AppState.RECORDING
+    tray.refresh()
+    tray.refresh()
+    assert spy.icon_sets == 1
+    assert spy.menu_updates == 4
+

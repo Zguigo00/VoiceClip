@@ -105,3 +105,43 @@ def test_ensure_model_cleans_staging_and_raises_when_all_sources_fail(tmp_path: 
         mgr.ensure_model()
     assert mgr.is_ready() is False
     assert not list(tmp_path.glob("*.staging*"))
+
+
+def test_ensure_model_rejects_truncated_download_and_falls_back(tmp_path: Path) -> None:
+    class TruncatedResponse(io.BytesIO):
+        def __init__(self, data: bytes, advertised_length: int) -> None:
+            super().__init__(data)
+            self.headers = {"Content-Length": str(advertised_length)}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    sources = (
+        ModelSource(
+            "truncated-mirror",
+            "files",
+            {"model": "https://trunc/model.onnx", "tokens": "https://trunc/tokens.txt"},
+        ),
+        ModelSource(
+            "good-mirror",
+            "files",
+            {"model": "https://good/model.onnx", "tokens": "https://good/tokens.txt"},
+        ),
+    )
+
+    def fake_opener(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url == "https://trunc/model.onnx":
+            # Advertises 200 bytes but stream drops after 64 bytes (>= min_model_bytes=32!)
+            return TruncatedResponse(b"X" * 64, advertised_length=200)
+        if url in ("https://trunc/tokens.txt", "https://good/tokens.txt"):
+            return FakeResponse(b"0 <blk>\n")
+        return FakeResponse(b"G" * 200)
+
+    mgr = ModelManager(tmp_path / "model", sources=sources, min_model_bytes=32, opener=fake_opener)
+    paths = mgr.ensure_model()
+    assert paths.model_file.read_bytes() == b"G" * 200
+

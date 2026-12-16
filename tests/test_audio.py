@@ -101,3 +101,29 @@ def test_recorder_raises_audio_error_when_no_stream_opens() -> None:
     rec = AudioRecorder(stream_factory=failing_factory, device_query=lambda: [])
     with pytest.raises(AudioError):
         rec.start()
+
+
+def test_recorder_tries_true_default_input_rate_and_standard_fallbacks() -> None:
+    opened_rates: list[int] = []
+
+    def fake_devices():
+        return [
+            {"name": "Sound Mapper", "max_input_channels": 2, "default_samplerate": 44100.0},
+            {"name": "Actual Mic", "max_input_channels": 1, "default_samplerate": 48000.0},
+        ]
+
+    def fake_stream_factory(*, samplerate, channels, dtype, device, callback):
+        opened_rates.append(int(samplerate))
+        if int(samplerate) != 48000:
+            raise RuntimeError(f"Rate {samplerate} unsupported")
+        return FakeStream(int(samplerate), callback)
+
+    rec = AudioRecorder(
+        device_name=None,
+        stream_factory=fake_stream_factory,
+        device_query=fake_devices,
+    )
+    rec.start()
+    assert 48000 in opened_rates
+    rec.cancel()
+

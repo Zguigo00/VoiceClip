@@ -75,7 +75,7 @@ class FakeRecorder:
     def stop(self) -> RecordingResult:
         self.is_recording = False
         n = int(16000 * self.duration_s)
-        return RecordingResult(np.zeros(n, dtype=np.float32), 16000, self.duration_s)
+        return RecordingResult(np.full(n, 0.1, dtype=np.float32), 16000, self.duration_s)
 
     def cancel(self) -> None:
         self.cancel_calls += 1
@@ -337,3 +337,166 @@ def test_history_caps_at_10_and_apply_settings_handles_hotkey_conflict() -> None
     assert "占用" in msg
     assert saved == []
     ctrl.shutdown()
+
+
+def test_rapid_double_tap_during_recorder_start_does_not_leak_stream() -> None:
+    start_entered = threading.Event()
+    release_start = threading.Event()
+    hud: list[HudEvent] = []
+
+    class SlowStartRecorder(FakeRecorder):
+        def start(self) -> None:
+            start_entered.set()
+            release_start.wait(timeout=3.0)
+            super().start()
+
+    rec = SlowStartRecorder(duration_s=1.0)
+    hotkeys = FakeHotkeyManager()
+    ctrl = VoiceClipController(
+        config=AppConfig(),
+        config_saver=lambda c: None,
+        model_manager=FakeModelManager(ready=True),
+        recognizer=FakeRecognizer("hello"),
+        recorder=rec,
+        clipboard_setter=lambda t: None,
+        hotkey_manager=hotkeys,
+        on_hud=hud.append,
+    )
+
+    t1 = threading.Thread(target=ctrl.toggle_recording)
+    t1.start()
+    assert start_entered.wait(timeout=2.0)
+
+    # Immediate cancel (e.g. Esc / double-tap) arrives while recorder.start() is still opening PortAudio
+    t2 = threading.Thread(target=ctrl.cancel_recording)
+    t2.start()
+    time.sleep(0.05)
+    release_start.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+    assert ctrl.state == AppState.IDLE
+    assert rec.is_recording is False
+    assert hotkeys.cancel_enabled is False
+    ctrl.shutdown()
+
+
+def test_silent_audio_does_not_transcribe_or_overwrite_clipboard() -> None:
+    clipboard = ["preserve-existing"]
+    hud: list[HudEvent] = []
+    transcribe_calls = {"count": 0}
+
+    class CountingRecognizer(FakeRecognizer):
+        def transcribe(self, samples, sample_rate=16000) -> str:
+            transcribe_calls["count"] += 1
+            return "그."
+
+    class SilentRecorder(FakeRecorder):
+        def stop(self) -> RecordingResult:
+            self.is_recording = False
+            return RecordingResult(np.zeros(16000, dtype=np.float32), 16000, 1.0)
+
+    ctrl = VoiceClipController(
+        config=AppConfig(),
+        config_saver=lambda c: None,
+        model_manager=FakeModelManager(ready=True),
+        recognizer=CountingRecognizer(),
+        recorder=SilentRecorder(duration_s=1.0),
+        clipboard_setter=clipboard.append,
+        hotkey_manager=FakeHotkeyManager(),
+        on_hud=hud.append,
+    )
+    ctrl.toggle_recording()
+    ctrl.toggle_recording()
+    assert _wait_until(lambda: ctrl.state == AppState.IDLE and any(e.kind == "error" for e in hud))
+    assert transcribe_calls["count"] == 0
+    assert clipboard == ["preserve-existing"]
+    assert ctrl.history == []
+    ctrl.shutdown()
+
+
+def test_tick_event_cannot_overwrite_hidden_hud_after_cancel() -> None:
+    hud: list[HudEvent] = []
+    tick_in_elapsed = threading.Event()
+    release_elapsed = threading.Event()
+    calls = {"n": 0}
+
+    class StallingElapsedRecorder(FakeRecorder):
+        def elapsed_seconds(self) -> float:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                tick_in_elapsed.set()
+                release_elapsed.wait(timeout=3.0)
+            return 0.5
+
+    ctrl = VoiceClipController(
+        config=AppConfig(),
+        config_saver=lambda c: None,
+        model_manager=FakeModelManager(ready=True),
+        recognizer=FakeRecognizer("ok"),
+        recorder=StallingElapsedRecorder(),
+        clipboard_setter=lambda t: None,
+        hotkey_manager=FakeHotkeyManager(),
+        on_hud=hud.append,
+    )
+    ctrl.toggle_recording()
+    assert tick_in_elapsed.wait(timeout=2.0)
+    ctrl.cancel_recording()
+    release_elapsed.set()
+    time.sleep(0.08)
+    assert hud[-1].kind == "hidden"
+    ctrl.shutdown()
+
+
+def test_apply_settings_rolls_back_on_save_failure_and_retries_conflicted_hotkey() -> None:
+    class FailingSaveHotkey(FakeHotkeyManager):
+        def __init__(self) -> None:
+            super().__init__(start_ok=False, update_ok=True)
+            self.is_registered = False
+            self.update_calls: list[str] = []
+
+        def update_hotkey(self, hotkey: str) -> bool:
+            self.update_calls.append(hotkey)
+            self.hotkey = hotkey
+            self.is_registered = True
+            return True
+
+    def broken_saver(_cfg: AppConfig) -> None:
+        raise OSError("disk full")
+
+    hotkeys = FailingSaveHotkey()
+    recorder = FakeRecorder()
+    recognizer = FakeRecognizer()
+    autostart_history: list[bool] = []
+    ctrl = VoiceClipController(
+        config=AppConfig(hotkey="Alt+Space", mic_device="OldMic", idle_unload_minutes=5, autostart=False),
+        config_saver=broken_saver,
+        model_manager=FakeModelManager(ready=True),
+        recognizer=recognizer,
+        recorder=recorder,
+        clipboard_setter=lambda t: None,
+        hotkey_manager=hotkeys,
+        on_hud=lambda e: None,
+        autostart_setter=autostart_history.append,
+    )
+    # 1. Partial failure during save must roll back hotkey, recorder, recognizer, and autostart
+    ok, _msg = ctrl.apply_settings(
+        AppConfig(hotkey="F8", mic_device="NewMic", idle_unload_minutes=10, autostart=True)
+    )
+    assert ok is False
+    assert hotkeys.hotkey == "Alt+Space"
+    assert recorder.device_name == "OldMic"
+    assert recognizer.idle_timeout == 300.0
+    assert autostart_history == [True, False]
+    assert ctrl.config.hotkey == "Alt+Space"
+
+    # 2. When startup hotkey conflicted (is_registered=False), saving same hotkey retries registration
+    hotkeys.is_registered = False
+    hotkeys.update_calls.clear()
+    ctrl._config_saver = lambda _c: None
+    ok2, msg2 = ctrl.apply_settings(AppConfig(hotkey="Alt+Space", mic_device="OldMic", idle_unload_minutes=5, autostart=False))
+    assert ok2 is True and msg2 == ""
+    assert hotkeys.update_calls == ["Alt+Space"]
+    assert hotkeys.is_registered is True
+    ctrl.shutdown()
+

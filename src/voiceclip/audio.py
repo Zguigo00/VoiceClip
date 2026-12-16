@@ -165,11 +165,10 @@ class AudioRecorder:
             device_name = self._device_name
 
         device_index, fallback_rate = self._resolve_device(device_name)
-        candidate_rates = [TARGET_SAMPLE_RATE]
-        if fallback_rate > 0 and fallback_rate != TARGET_SAMPLE_RATE:
-            candidate_rates.append(fallback_rate)
-        elif FALLBACK_SAMPLE_RATE not in candidate_rates:
-            candidate_rates.append(FALLBACK_SAMPLE_RATE)
+        candidate_rates: list[int] = []
+        for rate in (TARGET_SAMPLE_RATE, fallback_rate, FALLBACK_SAMPLE_RATE, 44100):
+            if rate > 0 and rate not in candidate_rates:
+                candidate_rates.append(rate)
 
         stream: Any | None = None
         chosen_rate = TARGET_SAMPLE_RATE
@@ -266,10 +265,23 @@ class AudioRecorder:
                     return dev.index, int(round(dev.default_samplerate))
             logger.warning("Saved microphone '%s' not found; falling back to default", device_name)
 
-        default_rate = FALLBACK_SAMPLE_RATE
-        if devices:
-            default_rate = int(round(devices[0].default_samplerate)) or FALLBACK_SAMPLE_RATE
+        default_rate = self._query_default_input_samplerate()
+        if default_rate <= 0:
+            default_rate = FALLBACK_SAMPLE_RATE
+            if devices:
+                default_rate = int(round(devices[0].default_samplerate)) or FALLBACK_SAMPLE_RATE
         return None, default_rate
+
+    def _query_default_input_samplerate(self) -> int:
+        if self._device_query is not _default_device_query:
+            return 0
+        try:
+            import sounddevice as sd
+
+            info = sd.query_devices(kind="input")
+            return int(round(float(info.get("default_samplerate", 0))))
+        except Exception:
+            return 0
 
     def _audio_callback(
         self,
